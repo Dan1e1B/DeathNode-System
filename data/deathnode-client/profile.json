@@ -1,0 +1,6 @@
+{
+  "nodeId": 1,
+  "apiUrl": "https://192.168.4.1:8081",
+  "keyDir": "security/nodes",
+  "keystorePass": "deathnode"
+}

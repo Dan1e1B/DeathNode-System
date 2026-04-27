@@ -1,0 +1,108 @@
+@startuml structural-diagram
+title DeathNode deployment view (Proxy as vigilant)
+
+skinparam shadowing false
+skinparam componentStyle rectangle
+skinparam roundcorner 8
+skinparam nodesep 25
+skinparam ranksep 25
+skinparam wrapWidth 260
+skinparam defaultTextAlignment center
+
+skinparam component {
+  BorderColor #4C566A
+  BackgroundColor #ECEFF4
+  FontColor #2E3440
+}
+
+skinparam database {
+  BorderColor #4C566A
+  BackgroundColor #E5E9F0
+  FontColor #2E3440
+}
+
+skinparam note {
+  BorderColor #4C566A
+  BackgroundColor #FFFDF5
+  FontColor #2E3440
+}
+
+legend right
+  == Trust boundaries ==
+  - Nodes are partially trusted (members may be malicious).
+  - Proxy is the "vigilant" enforcement point.
+  - Server enforces cryptographic correctness and persists data.
+  - Databases store no plaintext reports.
+endlegend
+
+package "Node (member machine)" #ECEFF4 {
+  [DeathNode Client\n(UI + CLI)] as Client
+  [deathnode-crypto\n(encrypt + sign\nverify + decrypt)] as Crypto
+  database "Local files\n(data/deathnode-client)" as Local
+
+  Client --> Crypto : protect()/verify()/unprotect()
+  Client --> Local : append logs\nstore state
+}
+
+package "Vigilant (Reverse Proxy)" #ECEFF4 {
+  [DeathNode Proxy\n(Spring Boot)] as Proxy
+  [EnvelopeAuthService\n(signature check)] as PVerify
+  [RateLimiterService\n(in-memory)] as Rate
+  [BanService\n(persistent)] as Ban
+
+  Proxy --> PVerify : verify envelope\nnode_id ownership
+  Proxy --> Rate : rate limit per node
+  Proxy --> Ban : check / set bans
+}
+
+package "Application Server" #ECEFF4 {
+  [DeathNode Server\n(Spring Boot)] as Server
+  [EnvelopeVerification\n(signature + chain)] as SVerify
+  [Node Provisioning\n/admin/nodes/import] as Provision
+  [Node Directory\n/directory/nodes] as Directory
+
+  Server --> SVerify : verify before persist
+}
+
+package "Databases" #ECEFF4 {
+  database "PostgreSQL\n(secure_documents + nodes)" as PG
+  database "Proxy ban DB\n(H2 file)\n(data/deathnode-proxy-bans)" as H2
+}
+
+' Network links
+Client -[#2E3440,thickness=2]-> Proxy : HTTPS + mTLS\n(sync + directory)
+Proxy -[#2E3440,thickness=2]-> Server : HTTPS + mTLS\n(forwarded API)
+Server -[#2E3440,thickness=2]-> PG : JDBC (TLS enabled)\nsslmode=require
+Ban -[#2E3440,thickness=2]-> H2 : JDBC (local file)
+
+Server --> PG : persist protected envelopes\nstore node public keys
+Provision --> PG : upsert node keys
+Directory --> PG : list known node ids
+
+note bottom of Client
+Crypto material (from security/):
+- group key: security/nodes/group.symmetric.key
+- signing keys: security/nodes/<id>.key.pem / <id>.pub.pem
+- trusted node keys: security/nodes/nodes.truststore.p12
+- TLS client cert: security/tls/client/client.p12
+end note
+
+note bottom of Proxy
+Vigilant responsibilities (Challenge B):
+- Detect flood via per-node rate limit
+- Enforce bans (temporary or long-lived)
+- Never forward banned traffic
+
+Optional manual controls:
+- POST/DELETE /admin/bans/{nodeId} (when enabled)
+end note
+
+note bottom of Server
+Server responsibilities:
+- Verify secure envelopes (signature + chain)
+- Provide head state: GET /sync/{nodeId}/head
+- Persist protected data in Postgres
+- Store node public keys via admin import
+end note
+
+@enduml

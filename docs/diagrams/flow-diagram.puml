@@ -1,0 +1,147 @@
+@startuml
+title DeathNode end-to-end flow (with vigilant proxy + bans)
+
+' Visual quality
+skinparam shadowing false
+skinparam participantStyle rectangle
+skinparam roundcorner 8
+skinparam ArrowColor #2E3440
+skinparam sequence {
+  ArrowThickness 1
+  LifeLineBorderColor #4C566A
+  LifeLineBackgroundColor #ECEFF4
+  ParticipantBorderColor #4C566A
+  ParticipantBackgroundColor #E5E9F0
+  ParticipantFontColor #2E3440
+  BoxBorderColor #4C566A
+  BoxBackgroundColor #ECEFF4
+  ReferenceBorderColor #4C566A
+  ReferenceBackgroundColor #ECEFF4
+}
+
+hide footbox
+
+actor "Member\n(User)" as User
+
+box "Node" #ECEFF4
+  participant "Client UI / CLI" as Client
+  participant "Crypto (deathnode-crypto)" as Crypto
+  database "Local Store\n(data/deathnode-client)" as Local
+end box
+
+box "Vigilant (Proxy)" #ECEFF4
+  participant "Proxy API" as Proxy
+  participant "EnvelopeAuthService\n(signature verification)" as PVerify
+  participant "RateLimiter" as Rate
+  participant "BanService\n(persistent)" as Ban
+  database "H2 bans DB" as H2
+end box
+
+box "Server" #ECEFF4
+  participant "Sync API" as Server
+  participant "EnvelopeVerification\n(chain + signature)" as SVerify
+  database "PostgreSQL" as PG
+end box
+
+note over Client,Proxy
+All client traffic uses HTTPS + mTLS.
+Clients talk to the proxy only.
+end note
+
+== 1) Create report locally ==
+
+User -> Client : Write report JSON
+Client -> Crypto : protect(reportJson)
+Crypto -> Crypto : AES-256-GCM encrypt
+Crypto -> Crypto : compute entry_hash (SHA-256)
+Crypto -> Crypto : sign {log,encryption} (ECDSA)
+Crypto --> Client : SecureEnvelope
+
+Client -> Local : append to local NDJSON + state
+
+== 2) Upload: consult server head then push missing entries ==
+
+Client -> Proxy : GET /sync/{nodeId}/head
+Proxy -> Ban : check active ban(nodeId)
+Ban -> H2 : lookup ban
+alt node is banned
+  Proxy --> Client : 403 {status:"BANNED",...}
+else not banned
+  Proxy -> Server : GET /sync/{nodeId}/head
+  Server -> PG : findLastForNode(nodeId)
+  Server --> Proxy : 200 {lastSeq,lastEntryHash,nextSeq}
+  Proxy --> Client : 200 head state
+end
+
+Client -> Local : select local entries with seq >= nextSeq
+
+loop for each pending entry (in seq order)
+  Client -> Proxy : POST /sync (SecureEnvelope)
+  Proxy -> Ban : check active ban(nodeId)
+  Ban -> H2 : lookup ban
+  alt node is banned
+    Proxy --> Client : 403 {status:"BANNED",...}
+  else not banned
+    Proxy -> Rate : allowRequest(nodeId)?
+    alt rate limit exceeded
+      Rate --> Proxy : deny
+      Proxy -> Ban : banUntil(now + banSeconds)
+      Ban -> H2 : upsert ban
+      Proxy --> Client : 429 {status:"RATE_LIMITED",...}
+    else allowed
+      Rate --> Proxy : allow
+      Proxy -> PVerify : verify signature matches signature.node_id
+      alt invalid envelope
+        PVerify --> Proxy : error
+        Proxy --> Client : 400 {status:"REJECTED",...}
+      else valid envelope
+        PVerify --> Proxy : ok
+        Proxy -> Server : POST /sync (as JSON)
+        Server -> SVerify : verify(signature + chain linkage)
+        alt ok
+          SVerify --> Server : ok
+          Server -> PG : INSERT secure document
+          Server --> Proxy : 200 {status:"ACCEPTED"}
+          Proxy --> Client : 200 accepted
+        else rejected
+          SVerify --> Server : invalid
+          Server --> Proxy : 400 {status:"REJECTED",...}
+          Proxy --> Client : 400 rejected
+        end
+      end
+    end
+  end
+end
+
+== 3) Sync from every node ==
+
+Client -> Proxy : GET /directory/nodes
+Proxy -> Server : GET /directory/nodes
+Server -> PG : list distinct node ids
+Server --> Proxy : 200 {nodeIds:[...]}
+Proxy --> Client : 200 node list
+
+loop for each discovered nodeId
+  Client -> Proxy : GET /sync/{nodeId}?afterSeq=...&limit=...
+  Proxy -> Ban : check active ban(nodeId)
+  Ban -> H2 : lookup ban
+  alt node is banned
+    Proxy --> Client : 403 {status:"BANNED",...}
+  else not banned
+    Proxy -> Server : GET /sync/{nodeId}?... 
+    Server -> PG : SELECT envelopes afterSeq
+    Server --> Proxy : 200 {items:[...],nextAfterSeq,...}
+    Proxy --> Client : 200 pull result
+    Client -> Crypto : verify + unprotect each envelope
+    Client -> Local : store received chain
+  end
+end
+
+== 4) Optional: manual ban/unban (leadership) ==
+
+note over Proxy
+Admin endpoints are disabled by default.
+When enabled, they require X-Admin-Token.
+end note
+
+@enduml
